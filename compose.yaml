@@ -1,0 +1,117 @@
+x-service: &app
+  image: meeting-protocol:local
+  build:
+    context: .
+    target: local
+  env_file: .env
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+  volumes: [meeting_data:/data]
+
+x-env: &common
+  DATA_DIR: /data
+  DATABASE_URL: sqlite:////data/database/app.db
+  FFMPEG_PATH: /usr/bin/ffmpeg
+  FFPROBE_PATH: /usr/bin/ffprobe
+  QDRANT_URL: http://qdrant:6333
+  PDF_FONT_REGULAR: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+  PDF_FONT_BOLD: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+
+services:
+  init:
+    <<: *app
+    command: [python, -m, app.admin, init]
+    environment:
+      <<: *common
+      HF_TOKEN: ""
+      POLZA_API_KEY: ""
+    restart: "no"
+    network_mode: none
+
+  api:
+    <<: *app
+    environment:
+      <<: *common
+      # Only init consumes the bootstrap password and only worker sees provider keys.
+      ADMIN_PASSWORD: ""
+      HF_TOKEN: ""
+      POLZA_API_KEY: ""
+    depends_on:
+      init: {condition: service_completed_successfully}
+      qdrant: {condition: service_healthy}
+    # Publish only on the host loopback interface.
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    networks: [default, index]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    <<: *app
+    command: [python, -m, app.worker]
+    environment:
+      <<: *common
+      ADMIN_PASSWORD: ""
+      JWT_SECRET: ""
+      WORKER_PREFETCH_MODEL: ${WORKER_PREFETCH_MODEL:-true}
+      OMP_NUM_THREADS: ${WORKER_CPU_THREADS:-4}
+      MKL_NUM_THREADS: ${WORKER_CPU_THREADS:-4}
+    volumes: [meeting_data:/data, hf_cache:/model-cache]
+    networks: [default, index]
+    depends_on:
+      init: {condition: service_completed_successfully}
+      qdrant: {condition: service_healthy}
+    cpus: ${WORKER_CPUS:-4}
+    mem_limit: ${WORKER_MEMORY:-8g}
+    stop_grace_period: 2m
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -m, app.worker.health]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      # Gated model downloads are performed at runtime and cached on hf_cache.
+      start_period: 15m
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes: [qdrant_data:/qdrant/storage]
+    networks: [index]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+    healthcheck:
+      # Qdrant's minimal base image has bash; readiness is available on /readyz.
+      test: [CMD, bash, -c, "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.0\r\n\r\n' >&3 && read -r status <&3 && [[ $$status == *'200 OK'* ]]"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  tests:
+    profiles: [test]
+    image: meeting-protocol:test
+    build:
+      context: .
+      target: test
+    environment:
+      TMPDIR: /tmp
+      QDRANT_TEST_URL: http://qdrant:6333
+    networks: [index]
+    depends_on:
+      qdrant: {condition: service_healthy}
+
+networks:
+  index:
+    internal: true
+
+volumes:
+  meeting_data:
+  hf_cache:
+  qdrant_data:
